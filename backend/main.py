@@ -2,6 +2,9 @@ import litellm
 # litellm._turn_on_debug()
 
 import os
+# os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+os.environ["HF_HUB_DISABLE_SYMLINKS"] = "1" #Remove this if you have symlink permission in your environment. This is a workaround for environments like Google Colab that don't allow symlinks. 
+
 import json
 import uuid
 import asyncio
@@ -16,23 +19,32 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select , delete
+from docling.document_converter import DocumentConverter, PdfFormatOption
+from docling.datamodel.base_models import InputFormat, DocumentStream
+from docling.datamodel.pipeline_options import PdfPipelineOptions
+from docling.chunking import HierarchicalChunker
+
+from fastembed import SparseTextEmbedding
+from qdrant_client.models import SparseVectorParams
+from qdrant_client.models import Filter, FieldCondition, MatchValue, Prefetch, FusionQuery, Fusion, SparseVector
 
 from sentence_transformers import SentenceTransformer
 from qdrant_client import QdrantClient
-from qdrant_client.models import VectorParams, Distance, PointStruct, Filter, FieldCondition, MatchValue
+from qdrant_client.models import VectorParams, Distance, PointStruct
 from pydantic import BaseModel
 
 from strands import Agent
-from strands.models.litellm import LiteLLMModel 
+from strands.models.litellm import LiteLLMModel
+from torch import chunk 
 
 from tools import WorkspaceTools
 from fastapi.responses import StreamingResponse
 from database import get_db, SessionLocal
 from models import Conversation, Message as DBMessage
+from contextlib import asynccontextmanager
 
 load_dotenv()
 
-app = FastAPI(title="Chatbot API", version="1.0.0")
 
 class RenameRequest(BaseModel):
     title: str
@@ -41,15 +53,33 @@ class RenameRequest(BaseModel):
 print("Loading Embedding Model...")
 embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
 
+print("Loading Sparse (BM25) Model...")
+sparse_embedding_model = SparseTextEmbedding(model_name="Qdrant/bm25")
+
 qdrant = QdrantClient(path="./qdrant_db")
 COLLECTION_NAME = "chat_documents"
 
 if not qdrant.collection_exists(COLLECTION_NAME):
     qdrant.create_collection(
         collection_name=COLLECTION_NAME,
-        vectors_config=VectorParams(size=384, distance=Distance.COSINE),
+        vectors_config={
+            "dense": VectorParams(size=384, distance=Distance.COSINE),
+        },
+        sparse_vectors_config={
+            "sparse": SparseVectorParams()
+        }
     )
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # This runs on startup
+    yield
+    # This runs on shutdown, cleanly closing Qdrant before Python teardown
+    print("Shutting down... Closing Qdrant client.")
+    qdrant.close()
+
+# --- UPDATE THIS: Attach the lifespan to your app ---
+app = FastAPI(title="Chatbot API", version="1.0.0", lifespan=lifespan)
 
 # client = AsyncOpenAI(
 #     api_key=os.environ.get("GROQ_API_KEY"),
@@ -65,14 +95,15 @@ model = LiteLLMModel(
     # model_id="groq/llama-3.1-8b-instant", # Keep this as is
     model_id="groq/llama-3.3-70b-versatile", # Keep this as is
     params={
-        "temperature": 0.2, #
-        "custom_llm_provider": "groq" # Force the provider
+        "temperature": 0.2 #
+        # "custom_llm_provider": "groq" # Force the provider
     }
 )
 # Instantiate the tools using the secure dependency injection pattern
 workspace_tools = WorkspaceTools(
     qdrant=qdrant,
     embedding_model=embedding_model,
+    sparse_embedding_model=sparse_embedding_model,
     session_factory=SessionLocal
 )
 
@@ -167,14 +198,23 @@ async def delete_conversation(conversation_id: uuid.UUID, db: AsyncSession = Dep
     await db.commit()
     return {"status": "success"}
 
+
+
 @app.post("/upload")
 async def upload_document(
     file: UploadFile = File(...), 
     conversation_id: uuid.UUID = Form(...),
     db: AsyncSession = Depends(get_db)
 ):
-    if not file.filename.endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+    # 1. Validate File Types
+    allowed_extensions = (".pdf", ".docx", ".pptx", ".md", ".html")
+    if not file.filename.lower().endswith(allowed_extensions):
+        raise HTTPException(
+            status_code=400, 
+            detail="Unsupported file format. Please upload PDF, DOCX, PPTX, MD, or HTML."
+        )
+    
+    # 2. Database Conversation Logic
     conv = await db.get(Conversation, conversation_id)
     if not conv:
         conv = Conversation(
@@ -185,41 +225,89 @@ async def upload_document(
         db.add(conv)
         await db.commit()
 
-    # 1. Extract text from PDF
-    pdf_bytes = await file.read()
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    raw_text = ""
-    for page in reader.pages:
-        extracted = page.extract_text()
-        if extracted:
-            raw_text += extracted + "\n"
-            
-    if not raw_text.strip():
-        raise HTTPException(status_code=400, detail="Could not extract text from PDF.")
-
-    # 2. Chunking (Simple word-count window for the prototype)
-    words = raw_text.split()
-    chunk_size = 200 # Approx paragraphs
-    chunks = [" ".join(words[i:i + chunk_size]) for i in range(0, len(words), chunk_size)]
+    # 3. Configure Docling (VLM applied ONLY to PDFs)
+    pipeline_options = PdfPipelineOptions()
+    pipeline_options.generate_picture_images = True
+    pipeline_options.do_picture_description = True  # Triggers built-in VLM
     
-    # 3. Generate Embeddings
-    embeddings = embedding_model.encode(chunks)
+    converter = DocumentConverter(
+        allowed_formats=[
+            InputFormat.PDF, InputFormat.DOCX, InputFormat.PPTX, 
+            InputFormat.HTML, InputFormat.MD
+        ],
+        format_options={
+            InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)
+        }
+    )
     
-    # 4. Store in Qdrant with specific metadata
+    # 4. Parse the Document
+    file_bytes = await file.read()
+    
+    # Wrap the raw bytes and the filename into Docling's expected DocumentStream object
+    doc_stream = DocumentStream(
+        name=file.filename,
+        stream=io.BytesIO(file_bytes)
+    )
+    
+    # Pass the stream object directly
+    result = converter.convert(doc_stream)    
+    # 5. Layout-Aware Chunking
+    chunker = HierarchicalChunker()
+    chunks = chunker.chunk(result.document)
+    
+    # 6. Generate Dual Embeddings & Upsert
     document_id = str(uuid.uuid4())
     points = []
     
-    for i, (chunk, vector) in enumerate(zip(chunks, embeddings)):
+    for i, chunk in enumerate(chunks):
+        text = chunk.text
+        if not text.strip():
+            continue
+            
+        # --- 1. Safely Extract Docling Metadata FIRST ---
+        chunk_type = "text"
+        section_title = ""
+        
+        if hasattr(chunk, "meta") and chunk.meta:
+            if hasattr(chunk.meta, "doc_items") and chunk.meta.doc_items:
+                raw_class_name = type(chunk.meta.doc_items[0]).__name__
+                chunk_type = raw_class_name.replace("Item", "").lower()
+                
+            if hasattr(chunk.meta, "headings") and chunk.meta.headings:
+                section_title = " > ".join(chunk.meta.headings)
+
+        # --- 2. Inject Context for Embeddings ---
+        content_to_embed = chunk.text
+        if section_title:
+            content_to_embed = f"Section: {section_title}\n\n{chunk.text}"
+            
+        # --- 3. Dense Vector Generation ---
+        dense_vec = embedding_model.encode(content_to_embed).tolist()
+        
+        # --- 4. Sparse Vector (BM25) Generation ---
+        # Use content_to_embed so keyword search also sees the headings
+        sparse_result = list(sparse_embedding_model.embed([content_to_embed]))[0]
+        sparse_vec = {
+            "indices": sparse_result.indices.tolist(),
+            "values": sparse_result.values.tolist()
+        }
+
+        # --- 5. Build the Qdrant Point ---
         points.append(
             PointStruct(
                 id=str(uuid.uuid4()),
-                vector=vector.tolist(),
+                vector={
+                    "dense": dense_vec,
+                    "sparse": sparse_vec
+                },
                 payload={
                     "conversation_id": str(conversation_id),
                     "document_id": document_id,
                     "filename": file.filename,
                     "chunk_index": i,
-                    "text": chunk
+                    "text": text, # Keep raw text here so the LLM output stays clean
+                    "chunk_type": chunk_type,
+                    "section_title": section_title
                 }
             )
         )
@@ -229,7 +317,7 @@ async def upload_document(
     return {
         "status": "success", 
         "filename": file.filename,
-        "chunks_processed": len(chunks), 
+        "chunks_processed": len(points), 
         "document_id": document_id
     }
 
@@ -296,23 +384,55 @@ async def chat_endpoint(payload: ChatRequest, db: AsyncSession = Depends(get_db)
             workspace_tools.search_documents, #[cite: 1]
             workspace_tools.summarize_document, #[cite: 1]
             workspace_tools.search_chat_history, #[cite: 1]
-            workspace_tools.rename_conversation #[cite: 1]
+            workspace_tools.rename_conversation, #[cite: 1]
+            workspace_tools.web_search
         ],
         system_prompt = f"""You are a versatile AI Assistant and Workspace Companion. 
 
         CAPABILITIES:
-        1. General Knowledge & Chat: You can answer general knowledge questions, discuss industry trends (like AI, tech, news), help with coding, and engage in standard conversational Q&A.
+        1. General Knowledge & Chat: You can answer general knowledge questions, converse naturally, and assist with standard tasks.
         2. Workspace Management: You have tools to search, list, and summarize uploaded PDF documents, search past chat history, and rename conversations.
+        3. Web Search: You can search the live web for up-to-date information, current events, recent tech trends, and external facts.
 
         CRITICAL CONTEXT FOR THIS REQUEST:
         - The current active conversation ID is: `{conv_id}`
         - Whenever you need to rename this conversation using the `rename_conversation` tool, you MUST use this exact UUID string. Never use placeholder words like "current".
 
         RULES:
-        1. General Queries: For general knowledge, casual conversation, or external topics (e.g., recent AI trends, coding help, general facts), respond directly using your knowledge WITHOUT using any tools.
-        2. Workspace Queries: ONLY use workspace tools when the user explicitly asks to search, summarize, list, or manage uploaded documents or past chat history.
-        3. Tool Output Rules: When calling a tool, strictly output valid JSON and ensure all Tool IDs are integers.
-        4. Privacy: Never expose internal metadata (like raw UUIDs or database keys) to the user in your final response text.""")
+        1. General Queries: For standard conversational questions, general knowledge, or coding assistance, respond directly without using tools.
+        2. Web Queries: Use `web_search` when the user asks about recent news, current real-time events, latest tech releases, or information that requires live internet search.
+        3. Workspace Queries:
+           Use workspace tools ONLY when the user is asking about
+           an uploaded document or past chat history.
+        
+        4. Document Tool Selection:
+           - If the user asks which documents are uploaded:
+               use list_uploaded_documents.
+           - If the user asks to summarize or explain what a specific
+             document is about:
+               use summarize_document.
+           - If the user asks a factual question about the contents
+             of a document:
+               use search_documents.
+           - If the user asks about a specific document and provides
+             its filename, pass that filename/query information to
+             the appropriate document tool.
+           - Do not call multiple document tools for the same question
+             unless the previous tool result is insufficient.
+        
+        5. Document Retrieval:
+           For factual questions about document contents, prefer
+           search_documents over summarize_document.
+           Do not use summarize_document as a substitute for
+           targeted retrieval.
+        
+        6. Answering From Tool Results:
+           Base the answer on the retrieved document content.
+           If the retrieved content does not contain the requested
+           information, say that the information could not be found.
+           Do not guess or infer missing document facts.
+        7. Privacy: Never expose internal metadata (like raw UUIDs  or database keys) to the user in your final response text."""
+    )
     # 5. The Streaming Generator
     async def generate():
         full_assistant_response = ""

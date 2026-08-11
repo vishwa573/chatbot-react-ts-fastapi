@@ -5,14 +5,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from qdrant_client import QdrantClient
 from qdrant_client.models import Filter, FieldCondition, MatchValue
 from sentence_transformers import SentenceTransformer
-
+from duckduckgo_search import DDGS
 from models import Conversation, Message as DBMessage
+from qdrant_client.models import Filter, FieldCondition, MatchValue, Prefetch, FusionQuery, Fusion, SparseVector
+
+from rank_bm25 import BM25Okapi
+import numpy as np
 
 
 class WorkspaceTools:
-    def __init__(self, qdrant: QdrantClient, embedding_model: SentenceTransformer, session_factory):
+    def __init__(self, qdrant: QdrantClient, embedding_model: SentenceTransformer, sparse_embedding_model, session_factory):
         self.qdrant = qdrant
         self.embedding_model = embedding_model
+        self.sparse_embedding_model = sparse_embedding_model  
         self.session_factory = session_factory
         self.collection_name = "chat_documents"
 
@@ -64,24 +69,48 @@ class WorkspaceTools:
         Searches the text content of uploaded PDF documents for answers to a specific query.
         If conversation_id is provided, it restricts the search to that document's chat.
         """
-        print(f"\n>>> [TOOL START] search_documents | Args: query='{query}', conversation_id='{conversation_id}', kwargs={kwargs}")
+        print(f"\n>>> [TOOL START] search_documents | Args: query='{query}', conversation_id='{conversation_id}'")
         
         if not query:
             return "Error: No search query provided."
             
-        query_vector = self.embedding_model.encode(query).tolist()
+        # 1. Generate Both Query Vectors
+        # Dense
+        dense_vec = self.embedding_model.encode(query).tolist()
+        
+        # Sparse (BM25)
+        sparse_result = list(self.sparse_embedding_model.embed([query]))[0]
+        sparse_vec = SparseVector(
+            indices=sparse_result.indices.tolist(),
+            values=sparse_result.values.tolist()
+        )
 
+        # 2. Build the Conversation Filter
         query_filter = None
         if conversation_id:
             query_filter = Filter(
                 must=[FieldCondition(key="conversation_id", match=MatchValue(value=conversation_id))]
             )
 
+        # 3. Native Hybrid Search using Qdrant's Prefetch & RRF Fusion
         search_response = self.qdrant.query_points(
             collection_name=self.collection_name,
-            query=query_vector,
-            query_filter=query_filter,
-            limit=4
+            prefetch=[
+                Prefetch(
+                    query=dense_vec,
+                    using="dense",
+                    limit=10, # Fetch top 10 semantic matches
+                    filter=query_filter,
+                ),
+                Prefetch(
+                    query=sparse_vec,
+                    using="sparse",
+                    limit=10, # Fetch top 10 exact keyword matches
+                    filter=query_filter,
+                )
+            ],
+            query=FusionQuery(fusion=Fusion.RRF), # Tell Qdrant to fuse them!
+            limit=4 # Return the top 4 combined results
         )
 
         points = getattr(search_response, 'points', search_response)
@@ -89,49 +118,115 @@ class WorkspaceTools:
             print(">>> [TOOL RETURNING] No relevant information found.")
             return "No relevant information found in the documents."
 
-        snippets = [f"[Doc: {pt.payload.get('filename')}]\n{pt.payload.get('text')}" for pt in points if pt.score >= 0.15]
-        
-        if not snippets:
-            print(">>> [TOOL RETURNING] Matches found, but relevance score too low.")
-            return "Matches were found, but their relevance was too low."
+        # 4. Build Snippets
+        snippets = []
+        for pt in points:
+            # Note: RRF fusion scores are not cosine similarities, they are rank-based. 
+            # We don't need a strict 0.15 threshold here since RRF inherently pushes bad results down.
+            snippets.append(
+                f"[Doc: {pt.payload.get('filename')} | Type: {pt.payload.get('chunk_type')}]\n"
+                f"Section: {pt.payload.get('section_title')}\n"
+                f"{pt.payload.get('text')}"
+            )
 
         print(f">>> [TOOL RETURNING] Success. Returning {len(snippets)} snippets.")
+        print(f">>> [TOOL RETURNING] Snippet Preview: {snippets[:2]}...") if snippets else None
         return "\n\n---\n\n".join(snippets)
-
+    
     # ------------------------------------------------------------------
     # 3. Summarize Document
     # ------------------------------------------------------------------
     @tool
     async def summarize_document(self, filename: str, **kwargs) -> str:
         """
-        Retrieves the main text content of a specific uploaded file by its filename to generate a summary.
-        Use this when the user asks to summarize or give an overview of a specific PDF.
+        Retrieves representative content from a specific uploaded PDF
+        so the agent can answer overview questions about the document.
+        Use this when the user asks what a specific uploaded document
+        is about or asks for a summary/overview.
+
+        Do NOT use this for specific factual questions such as
+        author names, dates, affiliations, or specific claims.
+        Use search_documents for those questions
         """
-        print(f"\n>>> [TOOL START] summarize_document | Args: filename='{filename}', kwargs={kwargs}")
-        
+
+        print(
+            f"\n>>> [TOOL START] summarize_document | "
+            f"Args: filename='{filename}', kwargs={kwargs}"
+        )
+
         if not filename:
-             return "Error: No filename provided for summarization."
-             
+            return "Error: No filename provided for summarization."
+
+        # Retrieve the earliest chunks of the document.
+        # These usually contain the title, abstract, introduction,
+        # and other useful information for understanding the document.
         scroll_result, _ = self.qdrant.scroll(
             collection_name=self.collection_name,
             scroll_filter=Filter(
-                must=[FieldCondition(key="filename", match=MatchValue(value=filename))]
+                must=[
+                    FieldCondition(
+                        key="filename",
+                        match=MatchValue(value=filename)
+                    )
+                ]
             ),
-            limit=20, 
-            with_payload=["text", "chunk_index"],
+            limit=8,
+            with_payload=["text", "chunk_index", "section_title", "chunk_type"],
             with_vectors=False
         )
 
         if not scroll_result:
-            print(f">>> [TOOL RETURNING] Could not find content for: {filename}")
+            print(
+                f">>> [TOOL RETURNING] "
+                f"Could not find content for: {filename}"
+            )
             return f"Could not find any indexed content for file: {filename}"
 
-        sorted_chunks = sorted(scroll_result, key=lambda x: x.payload.get("chunk_index", 0))
-        full_text = "\n".join([pt.payload.get("text", "") for pt in sorted_chunks])
+        # Put chunks back into document order.
+        sorted_chunks = sorted(
+            scroll_result,
+            key=lambda x: x.payload.get("chunk_index", 0)
+        )
 
-        print(f">>> [TOOL RETURNING] Success. Returning text snippet of length {len(full_text[:3000])}")
-        return f"Document Content Snippet for '{filename}':\n\n{full_text[:3000]}"
+        # Build a compact representation.
+        sections = []
 
+        for pt in sorted_chunks:
+            payload = pt.payload
+
+            text = payload.get("text", "").strip()
+            if not text:
+                continue
+
+            section_title = payload.get("section_title")
+            chunk_type = payload.get("chunk_type")
+
+            header = ""
+
+            if section_title:
+                header += f"Section: {section_title}\n"
+
+            if chunk_type:
+                header += f"Type: {chunk_type}\n"
+
+            sections.append(
+                f"{header}{text}"
+            )
+
+        # Keep the tool result reasonably small.
+        content = "\n\n---\n\n".join(sections)
+        content = content[:5000]
+
+        print(
+            f">>> [TOOL RETURNING] "
+            f"Returning representative content of length {len(content)}"
+        )
+
+        return (
+            f"Representative content from '{filename}'. "
+            f"Use this content to answer the user's question "
+            f"about the document:\n\n{content}"
+        )
     # ------------------------------------------------------------------
     # 4. Search Chat History
     # ------------------------------------------------------------------
@@ -190,3 +285,37 @@ class WorkspaceTools:
             except Exception as e:
                 print(f">>> [TOOL RETURNING] Failed to rename: {e}")
                 return f"Failed to rename conversation: {str(e)}"
+
+    # ------------------------------------------------------------------
+    # 6. Web Search Tool
+    # ------------------------------------------------------------------
+    @tool
+    async def web_search(self, query: str, **kwargs) -> str:
+        """
+        Searches the web for up-to-date information, current events, recent tech news, or real-time facts.
+        Use this tool when the user asks about recent events, live data, or general web queries that require current information.
+        """
+        print(f"\n>>> [TOOL START] web_search | Args: query='{query}', kwargs={kwargs}")
+        
+        if not query:
+            return "Error: No search query provided."
+            
+        try:
+            results = list(DDGS().text(query, max_results=5))
+            if not results:
+                print(">>> [TOOL RETURNING] No web search results found.")
+                return f"No web search results found for query: '{query}'"
+
+            formatted_results = []
+            for res in results:
+                title = res.get("title", "No Title")
+                snippet = res.get("body", "No Snippet")
+                url = res.get("href", "")
+                formatted_results.append(f"**[{title}]({url})**\n{snippet}")
+
+            final_output = f"Web Search Results for '{query}':\n\n" + "\n\n---\n\n".join(formatted_results)
+            print(f">>> [TOOL RETURNING] Success. Retreived {len(results)} web results.")
+            return final_output
+        except Exception as e:
+            print(f">>> [TOOL RETURNING] Web search failed: {e}")
+            return f"Failed to execute web search: {str(e)}"
