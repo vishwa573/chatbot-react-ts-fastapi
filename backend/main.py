@@ -419,7 +419,7 @@ async def chat_endpoint(payload: ChatRequest, db: AsyncSession = Depends(get_db)
         1. General Knowledge & Chat: You can answer general knowledge questions,
         converse naturally, and assist with standard tasks.
         2. Workspace Management: You have tools to search, list, and summarize
-        uploaded PDF documents, search past chat history, and rename conversations.
+        uploaded documents, search past chat history, and rename conversations.
         3. Web Search: You can search the live web for up-to-date information,
         current events, recent tech trends, and external facts.
 

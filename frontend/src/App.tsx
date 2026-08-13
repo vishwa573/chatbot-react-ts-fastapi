@@ -139,9 +139,12 @@ function App() {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (!file.name.toLowerCase().endsWith('.pdf')) {
-      alert('Only PDF files are supported for RAG indexing.');
-      return;
+    const allowedExtensions = ['.pdf', '.docx', '.pptx', '.html', '.md'];
+    const extension = file.name.toLowerCase().slice(file.name.lastIndexOf('.'));
+
+    if (!allowedExtensions.includes(extension)) {
+        alert('Supported files: PDF, DOCX, PPTX, HTML, Markdown.');
+        return;
     }
 
     setIsUploading(true);
@@ -436,7 +439,7 @@ function App() {
         <input
           type="file"
           ref={fileInputRef}
-          accept=".pdf"
+          accept=".pdf,.docx,.pptx,.html,.md"
           onChange={handleFileUpload}
           style={{ display: 'none' }}
         />
@@ -447,7 +450,7 @@ function App() {
             className="upload-btn"
             onClick={() => fileInputRef.current?.click()}
             disabled={isUploading || (loadingChats[activeConversationId || "new"] || false)}
-            title="Upload PDF for RAG"
+            title="Upload document for RAG"
           >
             {isUploading ? '⏳' : '📎'}
           </button>
@@ -457,7 +460,7 @@ function App() {
             placeholder={
               isUploading
                 ? "Parsing & vectorizing document..."
-                : "Type a message or ask about your uploaded PDF..."
+                : "Type a message or ask about your uploaded documents..."
             }
             value={input}
             onChange={(e) => setInput(e.target.value)}

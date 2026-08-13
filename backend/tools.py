@@ -26,7 +26,7 @@ class WorkspaceTools:
     @tool
     async def list_uploaded_documents(self, required_dummy: str) -> str:
         """
-        Lists all PDF documents currently indexed in the workspace with their filenames and chat IDs.
+        Lists all documents currently indexed in the workspace with their filenames and chat IDs.
         Use this when the user asks what documents they have uploaded or available.
         ALWAYS pass the word "ignored" to the required_dummy parameter.
         IMPORTANT: Never show the internal Chat IDs to the user in your final response. 
@@ -71,7 +71,10 @@ class WorkspaceTools:
             page_end: Optional[int] = None,
         ) -> str:
         """
-        Search the text content of uploaded PDF documents.
+        Search the text content of uploaded documents.
+        Supported document types include:
+        PDF, DOCX, PPTX, HTML, and Markdown
+
         Use this tool when the user asks a factual question about
         the contents of an uploaded document, including questions
         about authors, names, dates, claims, definitions, sections,
@@ -193,14 +196,19 @@ class WorkspaceTools:
     @tool
     async def summarize_document(self, filename: str) -> str:
         """
-        Retrieves representative content from a specific uploaded PDF
-        so the agent can answer overview questions about the document.
+        Retrieves representative content from a specific uploaded document
+        so the agent can answer overview or summary questions about it.
+
+        Supported document types include:
+        PDF, DOCX, PPTX, HTML, and Markdown.
+
         Use this when the user asks what a specific uploaded document
         is about or asks for a summary/overview.
 
         Do NOT use this for specific factual questions such as
         author names, dates, affiliations, or specific claims.
-        Use search_documents for those questions
+        Use search_documents for those questions.
+
         """
 
         print(
@@ -211,9 +219,9 @@ class WorkspaceTools:
         if not filename:
             return "Error: No filename provided for summarization."
 
-        # Retrieve the earliest chunks of the document.
-        # These usually contain the title, abstract, introduction,
-        # and other useful information for understanding the document.
+        # Retrieve representative chunks from the document.
+        # The chunks are already indexed by Docling and can belong
+        # to any supported document type.
         scroll_result, _ = self.qdrant.scroll(
             collection_name=self.collection_name,
             scroll_filter=Filter(
