@@ -1,172 +1,262 @@
-# Chatbot (React + TypeScript frontend, FastAPI backend)
+# AI Workspace Chatbot
 
-A lightweight multi-turn chatbot project with a Vite + React TypeScript frontend and an async FastAPI backend that stores conversations in PostgreSQL and streams assistant replies using Server-Sent Events (SSE).
+This project is a full-stack chatbot application with a React + TypeScript frontend and an async FastAPI backend. It supports multi-turn chat, document-aware retrieval, conversation management, and live web/tool-assisted reasoning using an LLM via Groq and Strands.
 
-This README summarizes the implemented features, development setup, running the project locally, and troubleshooting tips.
+The app is designed as a local workspace assistant that can answer questions about uploaded documents, recall past chat context, and search the web when needed.
 
 ---
 
-## Key features
+## What this chatbot can do
 
-- Frontend
-  - Vite + React (TypeScript)
-  - Minimal, responsive chat UI (uses react-markdown for rendering assistant messages)
-  - Development and build scripts (dev, build, preview)
+### Chat experience
+- Multi-turn conversation flow in the sidebar and main chat area
+- New chat creation and active conversation switching
+- Rename existing conversations from the UI
+- Delete conversations and their associated messages
+- Edit a previously sent user message and regenerate the conversation branch
+- Streaming AI responses as tokens arrive from the backend
+- Markdown rendering for assistant messages in the frontend
 
-- Backend
-  - FastAPI async backend with these endpoints:
-    - `GET /health` - simple health check
-    - `GET /conversations` - list saved conversations
-    - `GET /conversations/{id}/messages` - get messages for a conversation
-    - `DELETE /conversations/{id}` - delete a conversation and its messages
-    - `POST /chat` - main chat endpoint; accepts a prompt + optional conversation_id
-  - Conversation and message persistence using SQLAlchemy (async) and PostgreSQL
-  - Lazy conversation creation (new conversation created automatically on first user message when none provided)
-  - Streaming assistant replies via Server-Sent Events (SSE) from the `/chat` endpoint
-  - System prompt + limited message history (default: last 10 messages) sent to the LLM for context
-  - Configured CORS to allow Vite dev server at `http://localhost:5173`
-  - Uses an async OpenAI-compatible client (configured to use GROQ API base URL in code)
+### Document RAG features
+- Upload supported files:
+  - PDF
+  - DOCX
+  - PPTX
+  - HTML
+  - Markdown
+- Ingest files through the FastAPI upload endpoint
+- Parse documents with Docling and chunk them using hierarchical chunking
+- Index files into Qdrant with:
+  - dense embeddings via SentenceTransformers
+  - sparse BM25-style embeddings via FastEmbed
+- Hybrid search across uploaded documents with Qdrant fusion search
+- Filter document retrieval by conversation and page range when useful
+- Summarize a document from indexed chunks
+- Ask factual questions about uploaded files and retrieve relevant excerpts
 
-- Database utilities
-  - `backend/init_db.py` to create database tables from SQLAlchemy models
+### Agent/tooling features
+- The backend uses Strands with LiteLLM and a Groq model for conversational agent behavior
+- Built-in tools include:
+  - list uploaded documents
+  - search document content
+  - summarize a document
+  - search chat history
+  - rename a conversation
+  - web search via DuckDuckGo
+- The system prompt instructs the agent when to use each tool and when to answer directly without workspace retrieval
+
+### Persistence and backend behavior
+- Conversation and message persistence using SQLAlchemy + PostgreSQL
+- Lazy conversation creation when the first user message is sent without an explicit conversation id
+- SSE streaming from `/chat` for incremental output
+- CORS configured for the frontend dev server on localhost:5173
+- Local Qdrant storage under `backend/qdrant_db`
+
+---
+
+## Project structure
+
+```text
+chatbot/
+├── README.md
+├── backend/
+│   ├── database.py
+│   ├── init_db.py
+│   ├── main.py
+│   ├── models.py
+│   ├── requirements.txt
+│   ├── tools.py
+│   └── qdrant_db/
+│       └── ...
+├── frontend/
+│   ├── package.json
+│   ├── src/
+│   ├── index.html
+│   ├── vite.config.ts
+│   └── ...
+└── .gitignore
+```
+
+---
+
+## Tech stack
+
+### Frontend
+- React 19
+- TypeScript
+- Vite
+- react-markdown
+
+### Backend
+- FastAPI
+- SQLAlchemy async ORM
+- PostgreSQL
+- Qdrant
+- Docling
+- SentenceTransformers
+- FastEmbed / BM25 sparse embeddings
+- Strands + LiteLLM + Groq
 
 ---
 
 ## Prerequisites
 
-- Git
-- Node.js (recommended v16+ or latest LTS)
-- npm or yarn (or pnpm) for frontend
-- Python 3.10+ (3.11 recommended) for backend
-- PostgreSQL accessible for the backend (or a hosted Postgres)
+- Python 3.10+ (3.11 recommended)
+- Node.js 18+ or newer
+- npm
+- PostgreSQL running and accessible
+- Groq API key
 
 ---
 
-## Environment variables
+## Environment setup
 
-Create a `.env` file in the `backend/` directory (the backend uses python-dotenv). Minimum variables required:
+Create a `.env` file in the `backend` directory:
 
-```
-# backend/.env (example)
+```env
 DATABASE_URL=postgresql+asyncpg://DB_USER:DB_PASS@DB_HOST:DB_PORT/DB_NAME
 GROQ_API_KEY=your_groq_api_key_here
-# (Optional) any other env used by your deployment or secrets manager
 ```
 
-Notes:
-- DATABASE_URL must be an async SQLAlchemy-compatible URL using asyncpg driver (example above).
-- The backend code sets the OpenAI-compatible client with a base_url that points to Groq by default. Set GROQ_API_KEY accordingly.
+Optional frontend env file for the dev client:
 
-On the frontend side (if you need to point the dev server at the backend), create a `.env` in `frontend/`:
-
-```
+```env
 # frontend/.env
 VITE_API_URL=http://localhost:8000
 ```
 
-(Adjust the name `VITE_API_URL` to match any environment variable your frontend code expects.)
+Notes:
+- `DATABASE_URL` must be a SQLAlchemy async PostgreSQL connection string.
+- The backend reads environment variables with `python-dotenv`.
+- If your frontend uses a different variable name than `VITE_API_URL`, adjust it accordingly.
 
 ---
 
-## Setup and run (development)
+## Backend setup
 
-1. Clone the repository
-
-```bash
-git clone <repo-url>
-cd <repo-folder>
-```
-
-2. Backend (FastAPI)
-
-- Create and activate a virtual environment, then install the dependencies. The project does not include a checked-in `requirements.txt`; install the common packages used by the code:
+From the project root:
 
 ```bash
 cd backend
 python -m venv .venv
-# Windows PowerShell
-.\.venv\Scripts\Activate.ps1
-# or on cmd.exe
-.\.venv\Scripts\activate
-
-pip install --upgrade pip
-pip install fastapi uvicorn[standard] python-dotenv openai sqlalchemy asyncpg
 ```
 
-- Configure environment variables in `backend/.env` (see above).
+On Windows PowerShell:
 
-- Create database tables:
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+Then install dependencies:
+
+```bash
+pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+Create database tables:
 
 ```bash
 python init_db.py
 ```
 
-- Start the backend server (default port 8000):
+Start the API:
 
 ```bash
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-You can now view automatic API docs at `http://localhost:8000/docs` (Swagger UI) and `http://localhost:8000/redoc`.
-
-3. Frontend (Vite + React)
-
-```bash
-cd ../frontend
-npm install
-# or `yarn` / `pnpm install`
-
-# Start dev server (defaults to http://localhost:5173)
-npm run dev
-```
-
-If the frontend needs to call the backend, ensure `VITE_API_URL` (or the appropriate env variable used by the frontend) points to `http://localhost:8000`.
+API docs are available at:
+- `http://localhost:8000/docs`
+- `http://localhost:8000/redoc`
 
 ---
 
-## Usage notes / behavior
+## Frontend setup
 
-- Multi-turn chat: The backend keeps conversation history in Postgres and sends a limited number of recent messages (default: last 10) to the LLM for context to avoid extremely long prompts.
-- Streaming: `/chat` streams partial assistant output using SSE. The frontend should handle SSE events to render chunks progressively and then finalize the stored assistant message after streaming ends.
-- Hardcoded user: The current implementation uses a hardcoded `CURRENT_USER_ID` in `backend/main.py` and `models.py` as `user_123`. This is intentional for the current development phase and prepares the codebase for a future auth phase.
-- System prompt: A system message is prepended to every LLM call to control assistant behavior. It can be edited in `backend/main.py`.
-
----
-
-## Configuration you may want to change
-
-- `MAX_HISTORY` in `backend/main.py` (default 10) — number of recent messages sent to the LLM
-- CORS origins in `backend/main.py` — add production frontend origins as needed
-- Replace the hardcoded `CURRENT_USER_ID` with proper authentication (Phase 5 planned)
-- OpenAI/Groq client configuration — set keys and base URLs as appropriate for your LLM provider
-
----
-
-## Troubleshooting
-
-- "Could not connect to the database": verify `DATABASE_URL` is correct and your Postgres server accepts connections. Use the asyncpg-style URL shown above.
-- Missing env key errors (e.g., GROQ_API_KEY): ensure `backend/.env` exists and is loaded or set env vars in your environment.
-- SSE streaming not working in browser: ensure the frontend connects to the backend `http://localhost:8000/chat` using `EventSource` or equivalent and that CORS allows the origin.
-
----
-
-## Tests & Linting
-
-- Frontend lint script is available in `frontend/package.json`:
+From the project root:
 
 ```bash
 cd frontend
-npm run lint
+npm install
+npm run dev
 ```
 
-- No centralized test suite is included by default. Add unit or integration tests as needed for your workflow.
+This starts the Vite app on:
+- `http://localhost:5173`
+
+---
+
+## Main backend endpoints
+
+- `GET /health` — health check
+- `GET /conversations` — list conversations for the current user
+- `GET /conversations/{conversation_id}/messages` — fetch a chat thread
+- `PUT /conversations/{conversation_id}` — rename a conversation
+- `DELETE /conversations/{conversation_id}` — delete a conversation
+- `POST /upload` — upload a document and index it for RAG
+- `POST /chat` — send a message and stream the assistant response
+
+---
+
+## Document upload and retrieval flow
+
+1. Upload a supported document from the frontend.
+2. The backend validates the extension and creates or reuses the conversation.
+3. Docling converts the file and extracts content structure.
+4. The document is chunked and embedded with both dense and sparse vectors.
+5. Chunks are stored in Qdrant with metadata such as filename, section title, chunk type, and page numbers.
+6. The agent can answer questions using hybrid document search and summarization tools.
+
+---
+
+## Notes on current implementation
+
+- The app currently uses a hardcoded user id (`user_123`) in the backend for development simplicity.
+- The Qdrant client is configured to use the local `backend/qdrant_db` directory.
+- The agent is configured to use a Groq-compatible model via LiteLLM.
+- Conversation history is stored in PostgreSQL and is limited to the recent context used during each request.
+
+---
+
+## Common troubleshooting
+
+### Backend cannot connect to PostgreSQL
+- Check that PostgreSQL is running.
+- Verify the `DATABASE_URL` is correct.
+- Confirm your database user has permission to create tables.
+
+### Missing Groq API key
+- Ensure `GROQ_API_KEY` is present in `backend/.env`.
+- Restart the backend after updating environment variables.
+
+### Upload fails or document is not searchable
+- Confirm the file type is one of the supported formats.
+- Ensure the `backend/qdrant_db` directory is writable.
+- Check the backend logs for Docling or Qdrant errors.
+
+### Frontend cannot reach backend
+- Verify the frontend is using the correct API URL.
+- Confirm the backend is listening on port 8000.
+- Make sure CORS allows `http://localhost:5173`.
+
+---
+
+## Development notes
+
+- Run the frontend with `npm run dev` for local UI development.
+- Use `npm run build` to produce a production frontend build.
+- Use `npm run lint` to check TypeScript/ESLint issues.
+- The backend is intended to be run in a local Python environment with the dependencies from `backend/requirements.txt`.
 
 ---
 
 ## Contributing
 
-- Open issues or pull requests for bugs or feature requests.
-- Follow the project's coding conventions: TypeScript for frontend, idiomatic async FastAPI + SQLAlchemy for backend.
-
----
+This project is a working local AI workspace assistant. Contributions are welcome for:
+- UX improvements
+- better document parsing and chunking quality
+- extra tool integrations
+- auth and user-scoping improvements
+- stronger evaluation and regression tests
 
