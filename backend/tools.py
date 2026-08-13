@@ -3,11 +3,10 @@ from strands import tool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from qdrant_client import QdrantClient
-from qdrant_client.models import Filter, FieldCondition, MatchValue
 from sentence_transformers import SentenceTransformer
 from duckduckgo_search import DDGS
 from models import Conversation, Message as DBMessage
-from qdrant_client.models import Filter, FieldCondition, MatchValue, Prefetch, FusionQuery, Fusion, SparseVector
+from qdrant_client.models import Filter, FieldCondition, MatchValue, Range, Prefetch, FusionQuery, Fusion, SparseVector
 
 from rank_bm25 import BM25Okapi
 import numpy as np
@@ -25,7 +24,7 @@ class WorkspaceTools:
     # 1. List Uploaded Documents
     # ------------------------------------------------------------------
     @tool
-    async def list_uploaded_documents(self, required_dummy: str, **kwargs) -> str:
+    async def list_uploaded_documents(self, required_dummy: str) -> str:
         """
         Lists all PDF documents currently indexed in the workspace with their filenames and chat IDs.
         Use this when the user asks what documents they have uploaded or available.
@@ -33,7 +32,7 @@ class WorkspaceTools:
         IMPORTANT: Never show the internal Chat IDs to the user in your final response. 
         Only refer to documents by their filename
         """
-        print(f"\n>>> [TOOL START] list_uploaded_documents | Args: dummy='{required_dummy}', kwargs={kwargs}")
+        print(f"\n>>> [TOOL START] list_uploaded_documents | Args: dummy='{required_dummy}'")
         
         scroll_result, _ = self.qdrant.scroll(
             collection_name=self.collection_name,
@@ -64,11 +63,35 @@ class WorkspaceTools:
     # 2. Search Documents
     # ------------------------------------------------------------------
     @tool
-    async def search_documents(self, query: str, conversation_id: Optional[str] = None, **kwargs) -> str:
+    async def search_documents(
+            self,
+            query: str,
+            conversation_id: Optional[str] = None,
+            page_start: Optional[int] = None,
+            page_end: Optional[int] = None,
+        ) -> str:
         """
-        Searches the text content of uploaded PDF documents for answers to a specific query.
-        If conversation_id is provided, it restricts the search to that document's chat.
+        Search the text content of uploaded PDF documents.
+        Use this tool when the user asks a factual question about
+        the contents of an uploaded document, including questions
+        about authors, names, dates, claims, definitions, sections,
+        or specific information.
+        IMPORTANT:
+        - query is REQUIRED and must contain the actual information
+        being searched for.
+        - If a filename is mentioned, include the exact filename
+        in the query.
+        - Example:
+            query="Who is the author of 2510.25445v1.pdf?"
+        - conversation_id is OPTIONAL.
+        - Omit conversation_id when the requested document may have
+        been uploaded in another conversation.
+        - Do not pass the current conversation_id automatically.
+        - page_start and page_end are optional and should only be
+        provided when a page range is useful or explicitly requested.
+        - Never call this tool with an empty query.
         """
+
         print(f"\n>>> [TOOL START] search_documents | Args: query='{query}', conversation_id='{conversation_id}'")
         
         if not query:
@@ -86,11 +109,40 @@ class WorkspaceTools:
         )
 
         # 2. Build the Conversation Filter
-        query_filter = None
+        must_conditions = []
+
+        # Restrict to current conversation if provided
         if conversation_id:
-            query_filter = Filter(
-                must=[FieldCondition(key="conversation_id", match=MatchValue(value=conversation_id))]
+            must_conditions.append(
+                FieldCondition(
+                    key="conversation_id",
+                    match=MatchValue(value=conversation_id)
+                )
             )
+
+        # Optional page filtering
+        if page_start is not None or page_end is not None:
+
+            # Default missing boundaries
+            start = page_start if page_start is not None else page_end
+            end = page_end if page_end is not None else page_start
+
+            must_conditions.extend([
+                FieldCondition(
+                    key="page_end",
+                    range=Range(gte=start)
+                ),
+                FieldCondition(
+                    key="page_start",
+                    range=Range(lte=end)
+                ),
+            ])
+
+        query_filter = (
+            Filter(must=must_conditions)
+            if must_conditions
+            else None
+        )
 
         # 3. Native Hybrid Search using Qdrant's Prefetch & RRF Fusion
         search_response = self.qdrant.query_points(
@@ -99,18 +151,18 @@ class WorkspaceTools:
                 Prefetch(
                     query=dense_vec,
                     using="dense",
-                    limit=10, # Fetch top 10 semantic matches
+                    limit=15, # Fetch top 10 semantic matches
                     filter=query_filter,
                 ),
                 Prefetch(
                     query=sparse_vec,
                     using="sparse",
-                    limit=10, # Fetch top 10 exact keyword matches
+                    limit=15, # Fetch top 10 exact keyword matches
                     filter=query_filter,
                 )
             ],
             query=FusionQuery(fusion=Fusion.RRF), # Tell Qdrant to fuse them!
-            limit=4 # Return the top 4 combined results
+            limit=10 # Return the top k combined results
         )
 
         points = getattr(search_response, 'points', search_response)
@@ -124,7 +176,9 @@ class WorkspaceTools:
             # Note: RRF fusion scores are not cosine similarities, they are rank-based. 
             # We don't need a strict 0.15 threshold here since RRF inherently pushes bad results down.
             snippets.append(
-                f"[Doc: {pt.payload.get('filename')} | Type: {pt.payload.get('chunk_type')}]\n"
+                f"[Doc: {pt.payload.get('filename')} | "
+                f"Page: {pt.payload.get('page_numbers')} | "
+                f"Type: {pt.payload.get('chunk_type')}]\n"
                 f"Section: {pt.payload.get('section_title')}\n"
                 f"{pt.payload.get('text')}"
             )
@@ -137,7 +191,7 @@ class WorkspaceTools:
     # 3. Summarize Document
     # ------------------------------------------------------------------
     @tool
-    async def summarize_document(self, filename: str, **kwargs) -> str:
+    async def summarize_document(self, filename: str) -> str:
         """
         Retrieves representative content from a specific uploaded PDF
         so the agent can answer overview questions about the document.
@@ -151,7 +205,7 @@ class WorkspaceTools:
 
         print(
             f"\n>>> [TOOL START] summarize_document | "
-            f"Args: filename='{filename}', kwargs={kwargs}"
+            f"Args: filename='{filename}'"
         )
 
         if not filename:
@@ -171,7 +225,15 @@ class WorkspaceTools:
                 ]
             ),
             limit=8,
-            with_payload=["text", "chunk_index", "section_title", "chunk_type"],
+            with_payload=[
+                "text",
+                "chunk_index",
+                "section_title",
+                "chunk_type",
+                "page_numbers",
+                "page_start",
+                "page_end"
+            ],
             with_vectors=False
         )
 
@@ -202,6 +264,10 @@ class WorkspaceTools:
             chunk_type = payload.get("chunk_type")
 
             header = ""
+            page_numbers = payload.get("page_numbers", [])
+
+            if page_numbers:
+                header += f"Pages: {page_numbers}\n"
 
             if section_title:
                 header += f"Section: {section_title}\n"
@@ -231,12 +297,12 @@ class WorkspaceTools:
     # 4. Search Chat History
     # ------------------------------------------------------------------
     @tool
-    async def search_chat_history(self, query: str, **kwargs) -> str:
+    async def search_chat_history(self, query: str) -> str:
         """
         Searches through past conversation messages for previous discussions, decisions, or user notes.
         Use this when the user asks what was discussed earlier or asks about previous chats.
         """
-        print(f"\n>>> [TOOL START] search_chat_history | Args: query='{query}', kwargs={kwargs}")
+        print(f"\n>>> [TOOL START] search_chat_history | Args: query='{query}'")
         
         async with self.session_factory() as db:
             stmt = (
@@ -264,11 +330,11 @@ class WorkspaceTools:
     # 5. Rename Conversation
     # ------------------------------------------------------------------
     @tool
-    async def rename_conversation(self, conversation_id: str, new_title: str, **kwargs) -> str:
+    async def rename_conversation(self, conversation_id: str, new_title: str) -> str:
         """
-        Renames a conversation sidebar title based on conversation context or user request.
+        Renames a conversation sidebar title based on conversation context or userf request.
         """
-        print(f"\n>>> [TOOL START] rename_conversation | Args: id='{conversation_id}', new_title='{new_title}', kwargs={kwargs}")
+        print(f"\n>>> [TOOL START] rename_conversation | Args: id='{conversation_id}', new_title='{new_title}'")
         import uuid as uuid_pkg
         async with self.session_factory() as db:
             try:
@@ -290,12 +356,12 @@ class WorkspaceTools:
     # 6. Web Search Tool
     # ------------------------------------------------------------------
     @tool
-    async def web_search(self, query: str, **kwargs) -> str:
+    async def web_search(self, query: str) -> str:
         """
         Searches the web for up-to-date information, current events, recent tech news, or real-time facts.
         Use this tool when the user asks about recent events, live data, or general web queries that require current information.
         """
-        print(f"\n>>> [TOOL START] web_search | Args: query='{query}', kwargs={kwargs}")
+        print(f"\n>>> [TOOL START] web_search | Args: query='{query}")
         
         if not query:
             return "Error: No search query provided."

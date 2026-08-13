@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select , delete
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.datamodel.base_models import InputFormat, DocumentStream
-from docling.datamodel.pipeline_options import PdfPipelineOptions
+from docling.datamodel.pipeline_options import PdfPipelineOptions, AcceleratorOptions, AcceleratorDevice
 from docling.chunking import HierarchicalChunker
 
 from fastembed import SparseTextEmbedding
@@ -93,10 +93,10 @@ model = LiteLLMModel(
         "api_key": os.environ["GROQ_API_KEY"],
     },
     # model_id="groq/llama-3.1-8b-instant", # Keep this as is
-    model_id="groq/llama-3.3-70b-versatile", # Keep this as is
+    # model_id="groq/llama-3.3-70b-versatile", # Keep this as is
+    model_id="groq/openai/gpt-oss-120b", # Keep this as is
     params={
-        "temperature": 0.2 #
-        # "custom_llm_provider": "groq" # Force the provider
+        "temperature": 0.2, 
     }
 )
 # Instantiate the tools using the secure dependency injection pattern
@@ -229,7 +229,10 @@ async def upload_document(
     pipeline_options = PdfPipelineOptions()
     pipeline_options.generate_picture_images = True
     pipeline_options.do_picture_description = True  # Triggers built-in VLM
-    
+    # accelerator_options = AcceleratorOptions(
+    #     num_threads=8, 
+    #     device=AcceleratorDevice.CUDA # Forces PyTorch and ONNX to use your GPU
+    # )
     converter = DocumentConverter(
         allowed_formats=[
             InputFormat.PDF, InputFormat.DOCX, InputFormat.PPTX, 
@@ -267,15 +270,28 @@ async def upload_document(
         # --- 1. Safely Extract Docling Metadata FIRST ---
         chunk_type = "text"
         section_title = ""
+        page_numbers = []
         
         if hasattr(chunk, "meta") and chunk.meta:
             if hasattr(chunk.meta, "doc_items") and chunk.meta.doc_items:
                 raw_class_name = type(chunk.meta.doc_items[0]).__name__
                 chunk_type = raw_class_name.replace("Item", "").lower()
-                
+
+                for doc_item in chunk.meta.doc_items:
+                    if hasattr(doc_item, "prov") and doc_item.prov:
+                        for provenance in doc_item.prov:
+                            if hasattr(provenance, "page_no"):
+                                page_numbers.append(provenance.page_no)
+
             if hasattr(chunk.meta, "headings") and chunk.meta.headings:
                 section_title = " > ".join(chunk.meta.headings)
 
+        page_numbers = sorted(set(page_numbers))
+
+        # Convenient single-page fields
+        page_start = page_numbers[0] if page_numbers else 1
+        page_end = page_numbers[-1] if page_numbers else 1
+        
         # --- 2. Inject Context for Embeddings ---
         content_to_embed = chunk.text
         if section_title:
@@ -304,10 +320,20 @@ async def upload_document(
                     "conversation_id": str(conversation_id),
                     "document_id": document_id,
                     "filename": file.filename,
+
                     "chunk_index": i,
-                    "text": text, # Keep raw text here so the LLM output stays clean
+
+                    # Actual extracted content
+                    "text": text,
+
+                    # Structural metadata
                     "chunk_type": chunk_type,
-                    "section_title": section_title
+                    "section_title": section_title,
+
+                    # Location metadata
+                    "page_numbers": page_numbers,
+                    "page_start": page_start,
+                    "page_end": page_end
                 }
             )
         )
@@ -387,52 +413,139 @@ async def chat_endpoint(payload: ChatRequest, db: AsyncSession = Depends(get_db)
             workspace_tools.rename_conversation, #[cite: 1]
             workspace_tools.web_search
         ],
-        system_prompt = f"""You are a versatile AI Assistant and Workspace Companion. 
+        system_prompt = f"""You are a versatile AI Assistant and Workspace Companion.
 
         CAPABILITIES:
-        1. General Knowledge & Chat: You can answer general knowledge questions, converse naturally, and assist with standard tasks.
-        2. Workspace Management: You have tools to search, list, and summarize uploaded PDF documents, search past chat history, and rename conversations.
-        3. Web Search: You can search the live web for up-to-date information, current events, recent tech trends, and external facts.
+        1. General Knowledge & Chat: You can answer general knowledge questions,
+        converse naturally, and assist with standard tasks.
+        2. Workspace Management: You have tools to search, list, and summarize
+        uploaded PDF documents, search past chat history, and rename conversations.
+        3. Web Search: You can search the live web for up-to-date information,
+        current events, recent tech trends, and external facts.
 
         CRITICAL CONTEXT FOR THIS REQUEST:
         - The current active conversation ID is: `{conv_id}`
-        - Whenever you need to rename this conversation using the `rename_conversation` tool, you MUST use this exact UUID string. Never use placeholder words like "current".
+        - This ID identifies the current chat conversation.
+        - It is NOT automatically the scope of document retrieval.
+        - Do NOT pass the current conversation ID to search_documents merely
+        because it is the current conversation.
+        - When renaming this conversation using rename_conversation, you MUST use
+        this exact UUID string. Never use placeholder words like "current".
 
         RULES:
-        1. General Queries: For standard conversational questions, general knowledge, or coding assistance, respond directly without using tools.
-        2. Web Queries: Use `web_search` when the user asks about recent news, current real-time events, latest tech releases, or information that requires live internet search.
-        3. Workspace Queries:
-           Use workspace tools ONLY when the user is asking about
-           an uploaded document or past chat history.
-        
-        4. Document Tool Selection:
-           - If the user asks which documents are uploaded:
-               use list_uploaded_documents.
-           - If the user asks to summarize or explain what a specific
-             document is about:
-               use summarize_document.
-           - If the user asks a factual question about the contents
-             of a document:
-               use search_documents.
-           - If the user asks about a specific document and provides
-             its filename, pass that filename/query information to
-             the appropriate document tool.
-           - Do not call multiple document tools for the same question
-             unless the previous tool result is insufficient.
-        
-        5. Document Retrieval:
-           For factual questions about document contents, prefer
-           search_documents over summarize_document.
-           Do not use summarize_document as a substitute for
-           targeted retrieval.
-        
-        6. Answering From Tool Results:
-           Base the answer on the retrieved document content.
-           If the retrieved content does not contain the requested
-           information, say that the information could not be found.
-           Do not guess or infer missing document facts.
-        7. Privacy: Never expose internal metadata (like raw UUIDs  or database keys) to the user in your final response text."""
-    )
+
+        1. GENERAL QUERIES:
+        For standard conversational questions, general knowledge, or coding
+        assistance, respond directly without using workspace tools.
+
+        2. WEB QUERIES:
+        Use web_search when the user asks about recent news, current events,
+        latest releases, current information, or information requiring live
+        internet access.
+
+        3. WORKSPACE QUERIES:
+        Use workspace tools ONLY when the user is asking about an uploaded
+        document or past chat history.
+
+        4. DOCUMENT TOOL SELECTION:
+
+        - If the user asks which documents are uploaded:
+            use list_uploaded_documents.
+
+        - If the user asks to summarize or explain what a specific document
+            is generally about:
+            use summarize_document.
+
+        - If the user asks a factual or targeted question about the contents
+            of a document:
+            use search_documents.
+
+        - If the user provides a filename, include the exact filename in the
+            query passed to the document tool whenever appropriate.
+
+        - Do not call multiple document tools for the same question unless
+            the previous tool result is insufficient.
+
+        5. SEARCH_DOCUMENTS QUERY RULES:
+
+        When using search_documents:
+
+        - The query MUST contain the actual information the user wants to find.
+        - If a filename is known, include the exact filename in the query.
+        - Do not use vague queries such as "search the document" or "find it".
+        - Never call search_documents with an empty query.
+
+        Examples:
+
+        User:
+        "Who is the author of research.pdf?"
+
+        Use:
+        search_documents(
+            query="Who are the authors of research.pdf?"
+        )
+
+        User:
+        "Does research.pdf mention Mohamad Abou Ali?"
+
+        Use:
+        search_documents(
+            query="Does research.pdf mention Mohamad Abou Ali?"
+        )
+
+        User:
+        "What does the paper say about agentic AI?"
+
+        Use:
+        search_documents(
+            query="What does the paper research.pdf say about agentic AI?"
+        )
+
+        6. CONVERSATION_ID FOR DOCUMENT SEARCH:
+
+        The conversation_id parameter of search_documents is OPTIONAL.
+
+        IMPORTANT:
+        - Do NOT automatically pass the current conversation ID.
+        - Documents may have been uploaded in another conversation.
+        - If the user asks about a document and its originating conversation
+            is not explicitly known, omit conversation_id so the document search
+            can search across uploaded documents.
+        - Only provide conversation_id when there is a clear reason to restrict
+            the search to a particular conversation.
+
+        7. PAGE-AWARE DOCUMENT RETRIEVAL:
+
+        search_documents supports optional page_start and page_end parameters.
+
+        Use page filtering when the likely location of the requested
+        information is reasonably predictable.
+
+        - Authors, title, affiliations, abstract and publication information
+            are usually near the beginning of a paper.
+        - References and bibliography are usually near the end.
+        - If the user explicitly gives a page or page range, use it.
+        - For general questions where the location is unknown, omit
+            page_start and page_end.
+        - Do not invent precise page numbers without a reasonable basis.
+        - Page filtering is only a retrieval optimization. Always base the
+            final answer on the content actually returned by the tool.
+
+        8. ANSWERING FROM TOOL RESULTS:
+
+        Base the answer on the retrieved document content.
+
+        If the retrieved content does not contain the requested information,
+        say that the information could not be found.
+
+        Do not guess or infer missing document facts.
+
+        9. PRIVACY:
+
+        Never expose internal metadata such as raw UUIDs, database keys,
+        internal IDs, or implementation details in the final response.
+        """
+        )
     # 5. The Streaming Generator
     async def generate():
         full_assistant_response = ""
@@ -463,7 +576,19 @@ async def chat_endpoint(payload: ChatRequest, db: AsyncSession = Depends(get_db)
 
             # --- NEW: Graceful Rate Limit Handling ---
             if "RateLimitError" in error_str or "rate_limit_exceeded" in error_str:
-                safe_error_msg = "\n\n⚠️ **Rate limit exceeded.** We hit the 6,000 tokens-per-minute ceiling. Please wait a few seconds and try again."
+                # Determine the specific type of rate limit
+                error_lower = error_str.lower()
+                
+                if "tpm" in error_lower or "tokens_per_minute" in error_lower:
+                    safe_error_msg = "\n\n⚠️ **Rate limit exceeded (TPM).** We hit the tokens-per-minute ceiling. Please wait a few seconds and try again."
+                elif "tpd" in error_lower or "tokens_per_day" in error_lower:
+                    safe_error_msg = "\n\n⚠️ **Rate limit exceeded (TPD).** We hit the tokens-per-day ceiling. Please try again tomorrow."
+                elif "rpm" in error_lower or "requests_per_minute" in error_lower:
+                    safe_error_msg = "\n\n⚠️ **Rate limit exceeded (RPM).** We hit the requests-per-minute ceiling. Please wait a few seconds and try again."
+                elif "rpd" in error_lower or "requests_per_day" in error_lower:
+                    safe_error_msg = "\n\n⚠️ **Rate limit exceeded (RPD).** We hit the requests-per-day ceiling. Please try again tomorrow."
+                else:
+                    safe_error_msg = "\n\n⚠️ **Rate limit exceeded.** Please wait a moment and try again."
             else:
                 safe_error_msg = "\n\n⚠️ **An internal error occurred.** Please try again."
 
